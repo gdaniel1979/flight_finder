@@ -1,6 +1,6 @@
-# Futtatáshoz szükséges csomagok (a prod hoston telepített verziók)
+# Futtatáshoz szükséges csomagok (a prod környezet verziói: ~/.venvs/flight-finder-py312, Python 3.12)
 pydantic==2.13.0
-PyYAML==5.3.1
+PyYAML==6.0.4
 requests==2.32.5
 
 # Csak akkor kell, ha a Ryanairen kívül más légitársaság is be van kapcsolva (Google Flights)

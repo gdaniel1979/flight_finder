@@ -9,7 +9,9 @@
 #   sudo systemctl daemon-reload
 #   sudo systemctl restart flight-finder-web
 #
-# Az appban nincs belépés: aki ismeri a címet, az szerkesztheti a beállításokat.
+# Az appnak nincs saját belépése; az nginx csak My Life-belépéssel engedi tovább (auth_request, lásd a My Life
+# sync/nginx-flight-finder-protected.conf fájlját).
+# A ~/.local/bin/streamlit egy link a projekt saját környezetére (~/.venvs/flight-finder-py312/bin/streamlit, 2026-11-25 óta).
 
 [Unit]
 Description=Flight Finder Settings Streamlit App

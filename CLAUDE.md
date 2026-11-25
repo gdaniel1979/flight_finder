@@ -4,20 +4,27 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Running the application
 
+On the prod host the project has its own Python environment (since 2026-11-25): `~/.venvs/flight-finder-py312` (Python 3.12, created with
+`uv`, independent of the system Python, so an Ubuntu upgrade does not break it). The cron job and the settings app use it.
+Below, `$PY` = `~/.venvs/flight-finder-py312/bin/python`.
+
 ```bash
-python3.9 main.py                              # Full search using config.yaml
-python3.9 main.py --dry-run                    # Preview destinations/dates without API calls
-python3.9 main.py --date 2026-05-15            # Search a single specific date
-python3.9 main.py --destinations BCN,BGY,STN   # Search specific destinations only
-python3.9 main.py --config custom_config.yaml  # Use a different config file
-python3.9 main.py --all-airlines               # Ignore the weekly schedule (airlines.<key>.run_on)
+$PY main.py                                    # Full search using config.yaml
+$PY main.py --dry-run                          # Preview destinations/dates without API calls
+$PY main.py --date 2026-05-15                  # Search a single specific date
+$PY main.py --destinations BCN,BGY,STN         # Search specific destinations only
+$PY main.py --config custom_config.yaml        # Use a different config file
+$PY main.py --all-airlines                     # Ignore the weekly schedule (airlines.<key>.run_on)
 ```
 
 ## Settings web app
 
 ```bash
-streamlit run webapp.py --server.port 8503 --server.address 127.0.0.1   # local only
+~/.venvs/flight-finder-py312/bin/streamlit run webapp.py --server.port 8503 --server.address 127.0.0.1   # local only
 ```
+
+The installed systemd unit starts `~/.local/bin/streamlit`, which is a symlink to the environment's `streamlit` (so the unit
+itself did not need changing). Do not `pip uninstall streamlit` in the user site: that is what broke the app on 2026-11-24.
 
 `webapp.py` is a Streamlit form over every key in `config.yaml`. The tabs follow one rule: **Keresés** holds conditions that apply to every airline, **Légitársaságok** holds everything airline-specific (one row per airline with the same four settings — enabled, own price limit, search schedule, destinations — plus the request pacing of the two data sources; destinations are a multiselect labelled `NAP (Naples)` with a "Minden útvonal" option stored as `"all"`, Ryanair's choices come live from its route API, cached for a day), **Email** and **Rendszer** (logging only) the rest. Do not put an airline-specific setting on another tab.
 
@@ -142,8 +149,9 @@ To add another Google Flights airline: add an `Airline` enum value and a `GOOGLE
 - `fast-flights` (pulls in `primp`, `selectolax`, `protobuf`) — only needed when a Google Flights airline is enabled; imported lazily
 - `brevo` / `sib-api-v3-sdk` — optional; `notifier.py` falls back to direct HTTP without them
 
-`requirements.txt` lists only the required packages (plus `fast-flights` for the Google Flights airlines), pinned to the versions on the prod host; install with `pip install -r requirements.txt`.
+`requirements.txt` lists only the required packages (plus `fast-flights` for the Google Flights airlines), pinned to the versions in the prod environment; install with `uv pip install --python ~/.venvs/flight-finder-py312/bin/python -r requirements.txt`
+(create the environment first: `uv venv --python 3.12 ~/.venvs/flight-finder-py312`).
 
 ## Deployment
 
-`.github/workflows/deploy.yml` runs on every push to `main`: it SSHes into the DigitalOcean prod host (`134.209.226.208`, user `gdaniel1979`) and runs `git pull` in `/home/gdaniel1979/my_projects/flight_finder_ryanair`. There is **no** `pip install` or `systemctl restart` step — dependencies and the cron/systemd unit are managed manually on the host. If a change introduces a new dependency, install it on the host before merging.
+`.github/workflows/deploy.yml` runs on every push to `main`: it SSHes into the DigitalOcean prod host (`134.209.226.208`, user `gdaniel1979`) and runs `git pull` in `/home/gdaniel1979/my_projects/flight_finder_ryanair`. There is **no** `pip install` or `systemctl restart` step — dependencies and the cron/systemd unit are managed manually on the host. If a change introduces a new dependency, install it into `~/.venvs/flight-finder-py312` on the host before merging.
