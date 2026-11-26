@@ -15,8 +15,10 @@ import pytest
 
 from models import Airline, SearchConfig
 from filter import FlightFilter
+import scrapers.google_flights_scraper as gfs
 from scrapers.google_flights_scraper import (
-    CITY_NAMES, GOOGLE_FLIGHTS_AIRLINES, GoogleFlightsBlocked, GoogleFlightsClient, GoogleFlightsScraper, Row,
+    CITY_NAMES, GOOGLE_FLIGHTS_AIRLINES, GoogleFlightsBlocked, GoogleFlightsClient, GoogleFlightsNoResult,
+    GoogleFlightsScraper, Row, is_error_response,
 )
 
 D1 = date(2026, 11, 4)
@@ -173,3 +175,68 @@ def test_scraper_max_price_overrides_global_limit():
     scraper.max_price = 60
     f = FlightFilter(SearchConfig(max_price=None), [scraper])
     assert f.find_trips(destinations=["FCO"], dates=[D1]) == []
+
+
+# ── A Google hibaválasza („Loading results” váz járatok nélkül) ≠ nincs járat ───────────────────────────────────────
+
+OK_BLOCK = "<script>AF_initDataCallback({key: 'ds:1', hash: '9', data:[[null,[[1,2,3]]],[[[\"BUD\",0]]]]});</script>"
+ERR_BLOCK = ("<script>AF_initDataCallback({key: 'ds:1',  data:[13,null,[[\"type.googleapis.com/travel.frontend."
+             "flights.ErrorResponse\",[]]]]});</script>")
+
+
+def test_error_response_detection():
+    assert not is_error_response("<div>Loading results</div>" + OK_BLOCK)
+    assert is_error_response("<div>Loading results</div>" + ERR_BLOCK)
+    assert not is_error_response("<html>nincs adatblokk</html>")           # átalakított oldal: a régi viselkedés
+    other = "<script>AF_initDataCallback({key: 'ds:2', data:[\"flights.ErrorResponse\"]});</script>"
+    assert not is_error_response(OK_BLOCK + other)                          # csak a ds:1 blokk számít
+
+
+def flaky_client(monkeypatch, misses):
+    """`misses`: (honnan, hova) → hány próba ad hibaválaszt, mielőtt az eredmény megjön (None: soha nem jön meg)."""
+    monkeypatch.setattr(gfs, "NO_RESULT_RETRY_PAUSES", (0.0, 0.0, 0.0))
+    client = GoogleFlightsClient(request_delay=0)
+    client.fetched = []
+
+    def fake_fetch(origin, destination, flight_date):
+        client.fetched.append((origin, destination))
+        left = misses.get((origin, destination), 0)
+        if left is None or left > 0:
+            if left:
+                misses[(origin, destination)] = left - 1
+            raise GoogleFlightsNoResult("hibaválasz")
+        return PAGES.get((origin, destination), [])
+
+    client._fetch = fake_fetch
+    return client
+
+
+def test_error_response_is_retried_until_the_answer_arrives(monkeypatch):
+    client = flaky_client(monkeypatch, {("BUD", "FCO"): 2})
+    assert len(client.rows("BUD", "FCO", D1)) == len(PAGES[("BUD", "FCO")])
+    assert client.fetched == [("BUD", "FCO")] * 3
+    assert (client.total_requests, client.failed_requests) == (1, 0)
+
+
+def test_missing_answer_counts_as_failed_not_as_no_flights(monkeypatch):
+    client = flaky_client(monkeypatch, {("BUD", "NAP"): None})
+    scraper = make_scraper(["NAP", "FCO"], client=client)
+    f = FlightFilter(SearchConfig(), [scraper])
+    trips = f.find_trips(destinations=["NAP", "FCO"], dates=[D1])
+
+    assert [t.outbound.destination for t in trips] == ["FCO"]
+    assert client.fetched.count(("BUD", "NAP")) == 4                        # 1 + 3 ismétlés
+    assert f.total_requests == 3 and f.failed_requests == 1                 # → figyelmeztetés a levélben
+
+
+def test_persistent_missing_answers_stop_the_google_part(monkeypatch):
+    monkeypatch.setattr(gfs, "NO_RESULT_GIVE_UP_AFTER", 2)
+    client = flaky_client(monkeypatch, {("BUD", "FCO"): None, ("BUD", "NAP"): None, ("BUD", "BER"): None})
+    with pytest.raises(GoogleFlightsNoResult):
+        client.rows("BUD", "FCO", D1)
+    with pytest.raises(GoogleFlightsBlocked):
+        client.rows("BUD", "NAP", D1)                                       # 2/2 útvonal-nap eredmény nélkül
+    sent = len(client.fetched)
+    with pytest.raises(GoogleFlightsBlocked):
+        client.rows("BUD", "BER", D1)
+    assert len(client.fetched) == sent                                      # leállás után nem megy ki kérés

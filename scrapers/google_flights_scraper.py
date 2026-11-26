@@ -36,6 +36,14 @@ CONSENT_COOKIES = {
 # Minimum várakozás két Google kérés között (másodperc); config: google_flights.request_delay
 REQUEST_DELAY = 3.0
 
+# Ha a Google a keresés eredménye helyett hibaválaszt ad (lásd is_error_response), rövid szünetekkel újrapróbáljuk.
+# 2026-11-26-i mérés: véletlenszerű, a kérések kb. fele ilyen, és az ismétlés többnyire meghozza az eredményt.
+NO_RESULT_RETRY_PAUSES = (4.0, 8.0, 15.0)     # szünetek az ismétlések előtt: legfeljebb 4 próba útvonal-naponként
+# Ha egy futásban legalább ennyi útvonal-nap után az eredmények ekkora része így sem jött meg, a Google-részt
+# leállítjuk: ez már tartós korlátozás, a további kérések csak terhelnék a Google-t (és szigorúbb tiltást hozhatnának).
+NO_RESULT_GIVE_UP_AFTER = 20
+NO_RESULT_GIVE_UP_RATIO = 0.8
+
 # A Google Flights-on keresztül elérhető fapados légitársaságok.
 #   match: a Google által kiírt légitársaság-név (kisbetűvel)
 #   routes: a Budapestről repült összes ismert útvonal (Wikipedia, 2026. július) – ebből
@@ -118,6 +126,26 @@ class GoogleFlightsBlocked(Exception):
     """A Google korlátozta a kéréseket – a futás hátralévő részében nem kérdezünk."""
 
 
+class GoogleFlightsNoResult(Exception):
+    """A Google erre az útvonal-napra ismétlés után sem adott eredményt (hibaválasz) – sikertelen kérésként számít,
+    nem úgy, hogy aznap nincs járat."""
+
+
+def is_error_response(html: str) -> bool:
+    """
+    Igaz, ha a Google a keresés eredménye helyett hibaválaszt ágyazott az oldalba: a `ds:1` adatblokk ilyenkor egy rövid
+    `travel.frontend.flights.ErrorResponse`. Az oldal ugyanaz a „Loading results” feliratú váz, mint egy rendes
+    válasznál (ez a felirat minden oldalon ott van), csak a járatok hiányoznak. Ha aznap tényleg nincs közvetlen járat,
+    a `ds:1` a teljes (üres) találati adatot hozza – ez tehát megkülönböztethető. Ha a blokk nincs az oldalon (a Google
+    átalakította), Hamis: ilyenkor a régi viselkedés marad (nincs találat = nincs járat).
+    """
+    start = html.find("AF_initDataCallback({key: 'ds:1'")
+    if start < 0:
+        return False
+    end = html.find("</script>", start)
+    return "flights.ErrorResponse" in html[start:end if end > 0 else start + 5000]
+
+
 class GoogleFlightsClient:
     """
     Közös letöltő a Google Flights-ra épülő scraperekhez: rate limit, futásonkénti
@@ -133,11 +161,15 @@ class GoogleFlightsClient:
         self._last_request_time = 0.0
         self._blocked_reason: Optional[str] = None
         self._cache: Dict[Tuple[str, str, date], List[Row]] = {}
+        # útvonal-napok, amelyekre megjött az eredmény / ismétlés után sem jött meg (a leállási döntéshez)
+        self.answered = 0
+        self.unanswered = 0
 
     def rows(self, origin: str, destination: str, flight_date: date) -> List[Row]:
         """
-        Az útvonal-nap összes járatsora (minden légitársaság). Hálózati hibánál vagy
-        Google-korlátozásnál kivételt dob; a sikertelen kérés nem kerül a gyorsítótárba.
+        Az útvonal-nap összes járatsora (minden légitársaság). Hálózati hibánál, Google-korlátozásnál
+        vagy ha ismétlés után sem jött eredmény (GoogleFlightsNoResult), kivételt dob; a sikertelen kérés
+        nem kerül a gyorsítótárba.
         """
         key = (origin, destination, flight_date)
         if key in self._cache:
@@ -147,10 +179,7 @@ class GoogleFlightsClient:
 
         self.total_requests += 1
         try:
-            rows = self._fetch(origin, destination, flight_date)
-            if not rows:
-                # A szerver oldali válasz néha üresen jön – egy ismétlés
-                rows = self._fetch(origin, destination, flight_date)
+            rows = self._fetch_until_answer(origin, destination, flight_date)
         except Exception:
             self.failed_requests += 1
             raise
@@ -197,13 +226,40 @@ class GoogleFlightsClient:
             self._block("a Google sütielfogadó oldala jött vissza (a rögzített süti már nem érvényes)")
         if resp.status_code != 200:
             raise RuntimeError(f"Google Flights HTTP {resp.status_code}")
+        if is_error_response(resp.text):
+            raise GoogleFlightsNoResult("a Google hibaválaszt adott (üres „Loading results” oldal)")
 
         try:
             flights = ff_core.parse_response(resp).flights
         except RuntimeError:
-            # "No flights found" – aznap nincs járat (vagy üres szerver oldali válasz)
+            # "No flights found" – a találati adat megjött, de aznap nincs közvetlen járat
             return []
         return [Row(f.name, f.departure, f.arrival, f.price, f.stops) for f in flights]
+
+    def _fetch_until_answer(self, origin: str, destination: str, flight_date: date) -> List[Row]:
+        """
+        `_fetch` ismétlése, amíg a Google eredményt ad (NO_RESULT_RETRY_PAUSES szünetekkel). Ha egyik próba sem hoz
+        eredményt: GoogleFlightsNoResult. Ha a futásban már az útvonal-napok nagy része így járt, a Google-részt
+        leállítja (GoogleFlightsBlocked), mint a többi korlátozásjelnél.
+        """
+        pauses = (0.0,) + tuple(NO_RESULT_RETRY_PAUSES)
+        for attempt, pause in enumerate(pauses, 1):
+            if pause:
+                time.sleep(pause)
+            try:
+                rows = self._fetch(origin, destination, flight_date)
+            except GoogleFlightsNoResult:
+                self.logger.debug(f"Google Flights: {origin}→{destination} {flight_date}: hibaválasz ({attempt}. próba)")
+                continue
+            self.answered += 1
+            return rows
+        self.unanswered += 1
+        done = self.answered + self.unanswered
+        if done >= NO_RESULT_GIVE_UP_AFTER and self.unanswered / done >= NO_RESULT_GIVE_UP_RATIO:
+            self._block(f"a Google tartósan nem ad eredményt ({self.unanswered}/{done} útvonal-napra "
+                        f"{len(pauses)} próbával sem)")
+        raise GoogleFlightsNoResult(f"a Google {len(pauses)} próbálkozásra sem adott eredményt "
+                                    f"(üres „Loading results” oldal)")
 
     def _block(self, reason: str) -> None:
         self._blocked_reason = reason
